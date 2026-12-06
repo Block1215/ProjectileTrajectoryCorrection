@@ -3,7 +3,9 @@ package dev.bl.projectiletrajectorycorrection;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.entity.EnderPearl;
 import org.bukkit.entity.Firework;
+import org.bukkit.entity.FishHook;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.ThrownExpBottle;
@@ -19,35 +21,36 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.projectiles.ProjectileSource;
 import org.bukkit.util.Vector;
 
+import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 
 /**
- * Makes a player's throw go exactly where it was aimed.
+ * Removes the random scatter from every player shot, and does the extra pearl
+ * catch handling for ender pearls and wind charges. This plugin exists for
+ * pearl catches: everything else only loses its scatter and otherwise stays
+ * exactly vanilla.
  *
  * Thrown items, tridents and bows go through vanilla's shootFromRotation:
  *     velocity = (normalize(aim) + randomNoise) * power
  *                + (known.x, onGround ? 0 : known.y, known.z)
- * We subtract the exact inertia (see {@link ShooterInertia}) and rebuild the
- * shot along the aim, removing the scatter on every axis. The horizontal and
- * vertical inertia are then left out or put back per /ptc horizontal and
- * /ptc vertical (default: horizontal removed, vertical kept as vanilla), the
- * same rule in every state (walking, jumping, falling, gliding) - but only
- * when aimed within a few degrees of straight up (/ptc inertia angle,
- * default 5). Any other throw keeps vanilla's inertia on both axes.
+ * We subtract the exact inertia (see {@link ShooterInertia}), rebuild the shot
+ * along the aim without the scatter, and add vanilla's inertia back.
  *
- * A wind charge is additionally spawned where the player was a few ticks
- * earlier (/ptc rewind), with the current aim - always, or only while gliding
- * on elytra (/ptc rewind elytraonly) - and only when aimed within a few
- * degrees of straight up (/ptc rewind angle, default 5).
+ * Ender pearls and wind charges only: when aimed within /ptc inertia angle
+ * (default 5) of straight up, the horizontal and vertical inertia are left out
+ * per /ptc horizontal and /ptc vertical (default: horizontal removed, vertical
+ * kept), the same rule in every state (walking, jumping, falling, gliding). A
+ * wind charge is also spawned where the player was a few ticks earlier
+ * (/ptc rewind) - always, or only while gliding (/ptc rewind elytraonly) - and
+ * only when aimed within /ptc rewind angle (default 5) of straight up.
  *
- * Crossbows are different: vanilla fires them WITHOUT any shooter inertia, at
- * the aim rotated about the player's up axis (multishot spreads the side
- * arrows). Subtracting inertia there would drag the arrow backwards while
- * flying, so crossbow shots only get their scatter removed.
- *
- * Firework rockets used by hand are left untouched.
+ * Crossbows fire WITHOUT any shooter inertia, at the aim rotated about the
+ * player's up axis (multishot spreads the side arrows), so a crossbow shot is
+ * snapped back onto that direction. A fishing bobber is thrown by its own
+ * formula (no inertia either); it is rebuilt with that formula minus the
+ * scatter. Firework rockets used by hand are left untouched.
  */
 public final class ProjectileLaunchListener implements Listener {
 
@@ -99,6 +102,11 @@ public final class ProjectileLaunchListener implements Listener {
         // grows any sideways speed by 15% every tick. Leave it exactly as vanilla.
         if (projectile instanceof Firework) return;
 
+        if (projectile instanceof FishHook) {
+            projectile.setVelocity(fishingHookVelocity(player.getLocation()));
+            return;
+        }
+
         // The direction vanilla actually throws in.
         Vector aim = look;
         if (projectile instanceof ThrownPotion || projectile instanceof ThrownExpBottle) {
@@ -125,10 +133,11 @@ public final class ProjectileLaunchListener implements Listener {
         double power = shot.dot(aim);
         if (power <= 0.0) power = shot.length();
 
-        // Scatter is always gone. Each inertia axis is removed only if enabled
-        // (/ptc horizontal, /ptc vertical) and the player is looking within
-        // /ptc inertia angle of straight up; otherwise vanilla's value goes back in.
-        boolean nearUp = 90.0 + eye.getPitch() <= Settings.inertiaAngle();
+        // Scatter is always gone and vanilla's inertia goes back in - except for
+        // a pearl or wind charge aimed within /ptc inertia angle of straight up,
+        // where each axis is left out if enabled (/ptc horizontal, /ptc vertical).
+        boolean pearlCatch = projectile instanceof EnderPearl || projectile instanceof WindCharge;
+        boolean nearUp = pearlCatch && 90.0 + eye.getPitch() <= Settings.inertiaAngle();
         Vector newVel = aim.clone().multiply(power);
         if (!nearUp || !Settings.removeHorizontal()) {
             newVel.setX(newVel.getX() + applied.getX());
@@ -215,6 +224,61 @@ public final class ProjectileLaunchListener implements Listener {
                     + " from pearl (hit reach " + PtcDebug.f(Settings.reach()) + "), pearl vel=" + PtcDebug.v(nearest.getVelocity())
                     + " pearl age=" + nearest.getTicksLived() + "t");
             }
+        }
+    }
+
+    private static volatile Method mthSin, mthCos;
+    private static volatile boolean mthBroken;
+
+    /**
+     * Vanilla's FishingHook(Player, ...) velocity without its scatter:
+     *     dir = (-sin(-yRot - 180), clamp(-sin(-xRot) / -cos(-xRot), -5, 5), -cos(-yRot - 180))
+     *     velocity = dir * (0.6 / |dir| + triangle(0.5, 0.0103365))   per axis
+     * The triangle noise is replaced by its centre, 0.5. Same float math and the
+     * same sine table (Mth) as vanilla, so only the scatter differs. No inertia.
+     */
+    private static Vector fishingHookVelocity(Location rot) {
+        float xRot = rot.getPitch();
+        float yRot = rot.getYaw();
+        float f2 = mcCos(-yRot * 0.017453292f - 3.1415927f);
+        float f3 = mcSin(-yRot * 0.017453292f - 3.1415927f);
+        float f4 = -mcCos(-xRot * 0.017453292f);
+        float f5 = mcSin(-xRot * 0.017453292f);
+        float y = Math.max(-5.0f, Math.min(5.0f, -(f5 / f4)));
+        double dx = -f3, dy = y, dz = -f2;
+        double k = 0.6 / Math.sqrt(dx * dx + dy * dy + dz * dz) + 0.5;
+        return new Vector(dx * k, dy * k, dz * k);
+    }
+
+    private static float mcSin(float a) { return mth(true, a); }
+    private static float mcCos(float a) { return mth(false, a); }
+
+    /** net.minecraft.util.Mth.sin/cos (a lookup table), or Math if unavailable. */
+    private static float mth(boolean sin, float a) {
+        if (!mthBroken) {
+            try {
+                if (mthSin == null) {
+                    Class<?> mth = Class.forName("net.minecraft.util.Mth", true,
+                        Bukkit.getServer().getClass().getClassLoader());
+                    mthCos = find(mth, "cos");
+                    mthSin = find(mth, "sin");
+                }
+                Method m = sin ? mthSin : mthCos;
+                Object r = m.getParameterTypes()[0] == double.class
+                    ? m.invoke(null, (double) a) : m.invoke(null, a);
+                return ((Number) r).floatValue();
+            } catch (Throwable t) {
+                mthBroken = true;
+            }
+        }
+        return (float) (sin ? Math.sin(a) : Math.cos(a));
+    }
+
+    private static Method find(Class<?> c, String name) throws NoSuchMethodException {
+        try {
+            return c.getMethod(name, double.class);
+        } catch (NoSuchMethodException e) {
+            return c.getMethod(name, float.class);
         }
     }
 
