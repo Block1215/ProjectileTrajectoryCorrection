@@ -1,9 +1,12 @@
 # All settings can be changed in game with /ptc (op only); changes are saved here.
 
-# Remove the thrower's horizontal movement from projectiles.   /ptc horizontal on|off
+# Every player projectile loses its random scatter. Ender pearls and wind
+# charges (pearl catches) additionally:
+
+# Remove the thrower's horizontal movement.                    /ptc horizontal on|off
 remove-horizontal-inertia: true
 
-# Remove the thrower's vertical movement from projectiles.     /ptc vertical on|off
+# Remove the thrower's vertical movement.                      /ptc vertical on|off
 # off = vertical inertia exactly as vanilla.
 remove-vertical-inertia: false
 

@@ -11,6 +11,7 @@ import org.bukkit.entity.EnderPearl;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.WindCharge;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.projectiles.ProjectileSource;
 import org.bukkit.scheduler.BukkitRunnable;
@@ -18,6 +19,7 @@ import org.bukkit.util.BoundingBox;
 import org.bukkit.util.RayTraceResult;
 import org.bukkit.util.Vector;
 
+import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
@@ -42,7 +44,8 @@ import java.util.UUID;
  * A pearl and charge thrown back to back (instant pearl catch) leave the hand
  * overlapping; the small early volume lets them separate and meet up in the air
  * instead of at the hand. The charge is removed without exploding, so the burst
- * never knocks the teleported player around.
+ * never knocks the teleported player around, and the pearl lands through
+ * vanilla's own landing code, so the teleport is exactly a vanilla pearl's.
  */
 public final class WindChargePearlCollisionTask extends BukkitRunnable {
 
@@ -129,18 +132,74 @@ public final class WindChargePearlCollisionTask extends BukkitRunnable {
                         PtcDebug.send((Player) ep.getShooter(), "HIT: " + report);
                     }
                     if (TEST_LOG) plugin.getLogger().info("[test] " + report);
-                    teleportOwner(ep, hitLoc);
+                    // (1) Remove the charge quietly - no explosion, no knockback.
                     playEffects(hitLoc);
-                    ep.remove();
                     wc.remove();
                     consumed.add(wc.getUniqueId());
+                    // (2) Land the pearl here: vanilla's own landing teleports the owner.
+                    landPearl(ep, hitLoc);
                     break;
                 }
             }
         }
     }
 
-    private void teleportOwner(EnderPearl ep, Location hitLoc) {
+    private static volatile boolean landBroken;
+
+    /**
+     * Makes the pearl land at {@code at} through vanilla's own
+     * ThrownEnderpearl.onHit, exactly as if it had hit a block there: the same
+     * teleport (PlayerTeleportEvent cause ENDER_PEARL, momentum and rotation
+     * kept), ender pearl damage, endermite chance, sound and dimension rules.
+     * Vanilla teleports to the pearl's old position, so both are set.
+     * Falls back to a plain teleport only if the server internals are missing.
+     */
+    private static void landPearl(EnderPearl ep, Location at) {
+        if (!landBroken) {
+            try {
+                Object pearl = ep.getClass().getMethod("getHandle").invoke(ep);
+                pearl.getClass().getMethod("setPos", double.class, double.class, double.class)
+                    .invoke(pearl, at.getX(), at.getY(), at.getZ());
+                pearl.getClass().getMethod("setOldPosAndRot").invoke(pearl);
+
+                ClassLoader cl = pearl.getClass().getClassLoader();
+                Class<?> vec3 = Class.forName("net.minecraft.world.phys.Vec3", true, cl);
+                Class<?> direction = Class.forName("net.minecraft.core.Direction", true, cl);
+                Class<?> blockPos = Class.forName("net.minecraft.core.BlockPos", true, cl);
+                Class<?> blockHit = Class.forName("net.minecraft.world.phys.BlockHitResult", true, cl);
+                Class<?> hitResult = Class.forName("net.minecraft.world.phys.HitResult", true, cl);
+
+                Object pos = vec3.getConstructor(double.class, double.class, double.class)
+                    .newInstance(at.getX(), at.getY(), at.getZ());
+                Object up = direction.getField("UP").get(null);
+                Object bp = blockPos.getConstructor(int.class, int.class, int.class)
+                    .newInstance(at.getBlockX(), at.getBlockY(), at.getBlockZ());
+                Object hit = blockHit.getConstructor(vec3, direction, blockPos, boolean.class)
+                    .newInstance(pos, up, bp, false);
+
+                Method onHit = null;
+                for (Class<?> c = pearl.getClass(); c != null && onHit == null; c = c.getSuperclass()) {
+                    try {
+                        onHit = c.getDeclaredMethod("onHit", hitResult);
+                    } catch (NoSuchMethodException ignored) {
+                        // keep looking up the hierarchy
+                    }
+                }
+                if (onHit == null) throw new NoSuchMethodException("onHit");
+                onHit.setAccessible(true);
+                onHit.invoke(pearl, hit);
+                return;
+            } catch (Throwable t) {
+                landBroken = true;
+                Bukkit.getLogger().warning("[ProjectileTrajectoryCorrection] vanilla pearl landing "
+                    + "unavailable, using a plain teleport: " + t);
+            }
+        }
+        fallbackTeleport(ep, at);
+        ep.remove();
+    }
+
+    private static void fallbackTeleport(EnderPearl ep, Location hitLoc) {
         ProjectileSource shooter = ep.getShooter();
         if (!(shooter instanceof Player player)) return;
         if (!player.isOnline()) return;
@@ -152,18 +211,15 @@ public final class WindChargePearlCollisionTask extends BukkitRunnable {
         Entity vehicle = player.getVehicle();
         if (vehicle != null) player.leaveVehicle();
 
-        player.teleport(dest);
+        player.teleport(dest, PlayerTeleportEvent.TeleportCause.ENDER_PEARL);
         player.setFallDistance(0.0f);
-
-        // Vanilla applies 5.0 fall-style damage on EP TP (unless creative).
         if (player.getGameMode() != GameMode.CREATIVE
                 && player.getGameMode() != GameMode.SPECTATOR) {
             player.damage(5.0, ep);
         }
-
         World w = dest.getWorld();
         if (w != null) {
-            w.playSound(dest, Sound.ENTITY_ENDERMAN_TELEPORT, SoundCategory.PLAYERS, 1.0f, 1.0f);
+            w.playSound(dest, Sound.ENTITY_PLAYER_TELEPORT, SoundCategory.PLAYERS, 1.0f, 1.0f);
         }
     }
 
